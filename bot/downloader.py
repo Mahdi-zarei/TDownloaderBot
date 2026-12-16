@@ -136,8 +136,8 @@ _ERROR_RULES: tuple[tuple[re.Pattern[str], Reason, bool], ...] = (
 
 # Most informative first, for picking one error when every post tool failed.
 _REASON_RANK = (
-    Reason.PRIVATE, Reason.DRM, Reason.UNAVAILABLE, Reason.LOGIN_REQUIRED, Reason.BLOCKED, Reason.LIVE, Reason.TOO_LARGE,
-    Reason.TOO_LONG, Reason.UNSUPPORTED, Reason.PLAYLIST, Reason.TIMEOUT, Reason.FAILED, Reason.NO_MEDIA,
+    Reason.PRIVATE, Reason.DRM, Reason.UNAVAILABLE, Reason.LOGIN_REQUIRED, Reason.BLOCKED, Reason.OUTDATED, Reason.LIVE,
+    Reason.TOO_LARGE, Reason.TOO_LONG, Reason.UNSUPPORTED, Reason.PLAYLIST, Reason.TIMEOUT, Reason.FAILED, Reason.NO_MEDIA,
 )
 
 
@@ -261,10 +261,19 @@ def _classify(lines: Iterable[str]) -> tuple[Reason, bool] | None:
     return None
 
 
+# yt-dlp couldn't run YouTube's player JS (n / signature challenge). The 403s and missing formats that follow
+# mean yt-dlp / yt-dlp-ejs is behind YouTube's current player, not that the site blocked the IP.
+_JS_CHALLENGE = _rx(r"(?:challenge|signature) solving failed", r"error solving \d+ challenge", r"nsig extraction failed")
+_JS_CHALLENGE_SYMPTOMS = frozenset({Reason.BLOCKED, Reason.NO_MEDIA, Reason.FAILED})
+
+
 def _diagnose(stderr: Iterable[str]) -> tuple[Reason, bool]:
     lines = list(stderr)
     errors = [line for line in lines if "ERROR" in line or "[error]" in line]
-    return _classify(errors) or _classify(lines) or (Reason.FAILED, False)
+    reason, auth = _classify(errors) or _classify(lines) or (Reason.FAILED, False)
+    if not auth and reason in _JS_CHALLENGE_SYMPTOMS and any(_JS_CHALLENGE.search(line) for line in lines):
+        return Reason.OUTDATED, False
+    return reason, auth
 
 
 # yt-dlp: "ERROR: [soundcloud] 1552744678: This video is DRM protected"; gallery-dl: "[instagram][error] ..."

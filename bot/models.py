@@ -30,6 +30,7 @@ class Reason(StrEnum):
     UNAVAILABLE = "unavailable"
     LOGIN_REQUIRED = "login_required"
     BLOCKED = "blocked"
+    OUTDATED = "outdated"
     TOO_LARGE = "too_large"
     TOO_LONG = "too_long"
     LIVE = "live"
@@ -46,6 +47,7 @@ USER_TEXT: dict[Reason, str] = {
     Reason.UNAVAILABLE: "This media is unavailable (removed or region-locked).",
     Reason.LOGIN_REQUIRED: "This media needs a signed-in account (age-restricted, members-only, or the site blocked guests).",
     Reason.BLOCKED: "The site blocked the download. Try again later.",
+    Reason.OUTDATED: "The site changed something and the downloader needs an update. Try again later.",
     Reason.TOO_LARGE: "The file is larger than the bot's upload limit.",
     Reason.TOO_LONG: "This is longer than the bot's length limit.",
     Reason.LIVE: "Live streams can't be downloaded.",
