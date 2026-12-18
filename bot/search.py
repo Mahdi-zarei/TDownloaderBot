@@ -20,7 +20,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
-from . import handlers, matching, pipeline
+from . import cleanup, handlers, matching, pipeline
 from .context import Ctx
 from .models import DownloadError, Reason
 from .sources import Mode
@@ -230,6 +230,7 @@ async def _start(ctx: Ctx, message: Message, user_id: int, query: str) -> None:
         text, markup = _view(s)
         s.message_id = (await message.reply(text, reply_markup=markup)).message_id
         _sessions[s.token] = s
+        cleanup.track(s.chat_id, s.reply_to, expected=None, extra=[s.message_id])
         await _fetch(ctx, s, 0, announce=False)
     except TelegramForbiddenError:
         log.info("user %s blocked the bot", user_id)
@@ -266,7 +267,7 @@ def _expired(ctx: Ctx, s: Session) -> bool:
 
 
 async def _expire(ctx: Ctx, s: Session) -> None:
-    if _sessions.pop(s.token, None) is not None:
+    if _sessions.pop(s.token, None) is not None and not await cleanup.close(ctx.bot, s.chat_id, s.reply_to):
         text = f"{_heading(s)}\nExpired — send your search again."
         await pipeline.edit_message(ctx.bot, s.chat_id, s.message_id, text)
 
@@ -333,6 +334,7 @@ async def on_button(cb: CallbackQuery, callback_data: SearchCb, ctx: Ctx) -> Non
         _sessions.pop(s.token, None)
         await pipeline.answer(cb)
         await pipeline.delete_message(ctx.bot, s.chat_id, s.message_id)
+        await cleanup.close(ctx.bot, s.chat_id, s.reply_to)
     elif a == "s" and 0 <= i < len(TABS):
         await _switch(ctx, s, cb, i)
     elif a == "p" and 0 <= i * PAGE_SIZE < len(s.results.get(s.tab) or []):

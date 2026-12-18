@@ -15,7 +15,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 
-from . import matching, spotify, tagging
+from . import cleanup, matching, spotify, tagging
 from .alerts import scrub
 from .context import Ctx
 from .db import JobStatus
@@ -236,15 +236,18 @@ async def _tick(ctx: Ctx, job: Job, view: View) -> None:
 
 
 async def send_from_cache(
-    ctx: Ctx, rule: SourceRule, ref: MediaRef, fmt: str, *, user_id: int, chat_id: int, reply_to: int | None
+    ctx: Ctx, rule: SourceRule, ref: MediaRef, fmt: str, *, user_id: int, chat_id: int, request_id: int | None
 ) -> bool:
-    """Re-sends a cached file by file_id; False when there is nothing (valid) cached."""
+    """Re-sends a cached file by file_id; False when there is nothing (valid) cached.
+
+    `request_id` is the user's message that asked for it, cleaned up once its requests are all delivered.
+    """
     key = ref.cache_key(fmt)
     sent = await ctx.db.get_cache(key)
     if sent is None:
         return False
     try:
-        await ctx.delivery.send_cached(chat_id, sent, reply_to=reply_to)
+        await ctx.delivery.send_cached(chat_id, sent)
     except TelegramBadRequest as e:
         log.info("dropping a stale %s cache entry: %s", rule.name, e.message)
         await ctx.db.delete_cache(key)
@@ -257,6 +260,7 @@ async def send_from_cache(
         await ctx.db.job_finish(job_id, JobStatus.CACHED)
 
     await quiet(record())
+    await quiet(cleanup.delivered(ctx.bot, chat_id, request_id))
     return True
 
 
@@ -368,6 +372,7 @@ async def finish_success(ctx: Ctx, job: Job, sent: Sent) -> None:
     ctx.metrics.job_finished(job.rule.name, JobStatus.DONE, egress=job.egress, nbytes=sent.size_bytes)
     if job.status_message_id is not None:
         await delete_message(ctx.bot, job.chat_id, job.status_message_id)
+    await quiet(cleanup.delivered(ctx.bot, job.chat_id, job.data.get("reply_to")))
 
 
 async def report_cancel(ctx: Ctx, job: Job) -> None:
@@ -451,8 +456,7 @@ async def video_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     video = await ctx.downloader.download_video(job.rule, job.ref.url, quality, workdir, job.progress)
     job.progress.set(Stage.UPLOADING)
     sent = await ctx.delivery.send_video(
-        job.chat_id, video, caption=video_caption(video.info, job.ref.url), workdir=workdir,
-        reply_to=job.data.get("reply_to"),
+        job.chat_id, video, caption=video_caption(video.info, job.ref.url), workdir=workdir
     )
     await _cache(ctx, job, sent)
     return sent
@@ -465,8 +469,7 @@ async def audio_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     prepared = await tagging.prepare_audio(audio, tags, fmt=None, cover_src=audio.thumb, crop=True)
     job.progress.set(Stage.UPLOADING)
     sent = await ctx.delivery.send_audio(
-        job.chat_id, prepared, caption=audio_caption(job.rule, audio.info, job.ref.url),
-        reply_to=job.data.get("reply_to"),
+        job.chat_id, prepared, caption=audio_caption(job.rule, audio.info, job.ref.url)
     )
     await _cache(ctx, job, sent)
     return sent
@@ -493,7 +496,7 @@ async def match_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     prepared = await tagging.prepare_audio(audio, tags, fmt=None, cover_src=cover or audio.thumb, crop=True)
     job.progress.set(Stage.UPLOADING)
     caption = f"{link(meta.url or job.ref.url, rule.label)} · {link(match.url, match.via)}"
-    sent = await ctx.delivery.send_audio(job.chat_id, prepared, caption=caption, reply_to=job.data.get("reply_to"))
+    sent = await ctx.delivery.send_audio(job.chat_id, prepared, caption=caption)
     await _cache(ctx, job, sent)
     return sent
 
@@ -502,8 +505,7 @@ async def post_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     post = await ctx.downloader.download_post(job.rule, job.ref.url, workdir, job.progress)
     job.progress.set(Stage.UPLOADING)
     sent = await ctx.delivery.send_post(
-        job.chat_id, post, caption=post_caption(job.rule, post, job.ref.url), workdir=workdir,
-        reply_to=job.data.get("reply_to"),
+        job.chat_id, post, caption=post_caption(job.rule, post, job.ref.url), workdir=workdir
     )
     await _cache(ctx, job, sent)
     return sent

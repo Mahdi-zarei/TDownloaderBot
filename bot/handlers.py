@@ -28,7 +28,7 @@ from aiogram.types import (
     User,
 )
 
-from . import pipeline, playlist, tag_editor
+from . import cleanup, pipeline, playlist, tag_editor
 from .admin import stop_user_work
 from .context import Ctx
 from .models import DownloadError, MediaRef, Probe, Quality
@@ -161,9 +161,11 @@ async def on_message(message: Message, ctx: Ctx, event_from_user: User) -> None:
         await message.answer(HINT_TEXT)
         return
     limit = ctx.settings.max_links_per_message
+    notes: list[int] = []
     if len(urls) > limit:
-        await message.reply(f"Only the first {limit} links are handled.")
+        notes.append((await message.reply(f"Only the first {limit} links are handled.")).message_id)
         urls = urls[:limit]
+    cleanup.track(message.chat.id, message.message_id, expected=len(urls), extra=notes)
     for url in urls:
         label = f"<code>{html.escape(pipeline.truncate(url, 80))}</code>: " if len(urls) > 1 else ""
         ctx.spawn(
@@ -194,7 +196,7 @@ async def start_url(
             await _open_picker(ctx, rule, ref, user_id=user_id, chat_id=chat_id, reply_to=reply_to)
             return
         fmt, flow = ("audio", pipeline.audio_flow) if rule.mode is Mode.PICK else pipeline.FLOWS[rule.mode]
-        if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=user_id, chat_id=chat_id, reply_to=reply_to):
+        if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=user_id, chat_id=chat_id, request_id=reply_to):
             return
         await pipeline.enqueue(
             ctx, rule=rule, ref=ref, fmt=fmt, user_id=user_id, chat_id=chat_id, reply_to=reply_to, flow=flow,
@@ -326,7 +328,7 @@ async def on_pick(cb: CallbackQuery, callback_data: PickCb, ctx: Ctx, state: FSM
 
     _pickers.pop(token, None)  # taken before any await, so a double tap can't start two jobs
     if action != "c" and await pipeline.send_from_cache(
-        ctx, p.rule, p.ref, fmt, user_id=p.user_id, chat_id=p.chat_id, reply_to=p.reply_to
+        ctx, p.rule, p.ref, fmt, user_id=p.user_id, chat_id=p.chat_id, request_id=p.reply_to
     ):
         await pipeline.answer(cb)
         await pipeline.delete_message(ctx.bot, p.chat_id, p.message_id)

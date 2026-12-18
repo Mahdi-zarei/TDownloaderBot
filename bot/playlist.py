@@ -18,7 +18,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from . import pipeline
+from . import cleanup, pipeline
 from .context import Ctx
 from .jobs import Job
 from .models import DownloadError, MediaRef, TrackList
@@ -281,7 +281,7 @@ async def _send_track(ctx: Ctx, s: ListSession, i: int) -> bool:
         s.failed.append((i, e.user_text))
         return True
     fmt, flow = pipeline.FLOWS[rule.mode]
-    if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=s.user_id, chat_id=s.chat_id, reply_to=None):
+    if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=s.user_id, chat_id=s.chat_id, request_id=None):
         s.sent += 1
         return True
     while (job := await pipeline.enqueue(
@@ -315,8 +315,12 @@ async def _send_track(ctx: Ctx, s: ListSession, i: int) -> bool:
 
 
 async def _report(ctx: Ctx, s: ListSession) -> None:
-    """The summary goes below the sent tracks; the status message above them is removed."""
-    text = _summary(s, "⚠️" if s.failed else "✅")
+    """The status message above the sent tracks is removed; a summary of what wasn't sent goes below them."""
+    if not s.failed:
+        await pipeline.delete_message(ctx.bot, s.chat_id, s.message_id)
+        await pipeline.quiet(cleanup.delivered(ctx.bot, s.chat_id, s.reply_to))
+        return
+    text = _summary(s, "⚠️")
     try:
         await ctx.bot.send_message(s.chat_id, text, reply_parameters=pipeline.reply_params(s.reply_to))
     except (TelegramBadRequest, TelegramRetryAfter) as e:

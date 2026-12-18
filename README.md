@@ -11,6 +11,8 @@ in the quality you pick, or audio with tags and cover art.
 - Search by name: type a song or video name to search YouTube Music songs, YouTube or SoundCloud, then tap
   results to get them.
 - Repeat requests are answered instantly from a cache.
+- Keeps the chat clean: once a request is delivered, your link and the bot's messages about it are removed,
+  leaving only the files. After a failure they stay, so you can see what went wrong.
 - Per-source egress: direct, built-in Cloudflare WARP, or your own SOCKS5/HTTP proxy.
 - Admin tools (stats, users, bans, broadcast, failure log, `/selftest`) that don't show the admin what
   people download.

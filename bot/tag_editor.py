@@ -274,8 +274,7 @@ async def _finish(ctx: Ctx, s: TagSession) -> None:
             job.progress.set(Stage.UPLOADING)
             await _render(ctx, s)
             sent = await ctx.delivery.send_audio(
-                s.chat_id, prepared, caption=pipeline.audio_caption(job.rule, audio.info, job.ref.url),
-                reply_to=s.reply_to,
+                s.chat_id, prepared, caption=pipeline.audio_caption(job.rule, audio.info, job.ref.url)
             )
     except Exception as e:
         failure = e

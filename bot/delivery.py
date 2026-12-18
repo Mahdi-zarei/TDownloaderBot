@@ -21,7 +21,7 @@ from aiogram.methods import (
     SendVideo,
     TelegramMethod,
 )
-from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo, MediaUnion, Message, ReplyParameters
+from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo, MediaUnion, Message
 from PIL import Image, ImageOps
 
 from .config import Settings
@@ -51,9 +51,7 @@ class Delivery:
         self.bot = bot
         self.settings = settings
 
-    async def send_video(
-        self, chat_id: int, video: VideoFile, *, caption: str, workdir: Path, reply_to: int | None = None
-    ) -> Sent:
+    async def send_video(self, chat_id: int, video: VideoFile, *, caption: str, workdir: Path) -> Sent:
         size = self._checked_size(video.path)
         meta = await _video_meta(video.path, video.thumb, workdir / f"tg-thumb-{video.path.stem}.jpg", video.info.duration)
         msg = await self._send(
@@ -66,15 +64,12 @@ class Delivery:
                 height=meta.height,
                 thumbnail=meta.thumb,
                 supports_streaming=True,
-            ),
-            reply_to,
+            )
         )
         kind, file_id = _media_of(msg)
         return Sent(kind=kind, file_id=file_id, size_bytes=size, caption=caption)
 
-    async def send_audio(
-        self, chat_id: int, audio: PreparedAudio, *, caption: str, reply_to: int | None = None
-    ) -> Sent:
+    async def send_audio(self, chat_id: int, audio: PreparedAudio, *, caption: str) -> Sent:
         size = self._checked_size(audio.path)
         msg = await self._send(
             SendAudio(
@@ -85,15 +80,12 @@ class Delivery:
                 performer=audio.tags.artist or None,
                 duration=round(audio.duration) if audio.duration else None,
                 thumbnail=FSInputFile(audio.thumb) if audio.thumb and audio.thumb.is_file() else None,
-            ),
-            reply_to,
+            )
         )
         kind, file_id = _media_of(msg)
         return Sent(kind=kind, file_id=file_id, size_bytes=size, caption=caption)
 
-    async def send_post(
-        self, chat_id: int, post: PostFiles, *, caption: str, workdir: Path, reply_to: int | None = None
-    ) -> Sent:
+    async def send_post(self, chat_id: int, post: PostFiles, *, caption: str, workdir: Path) -> Sent:
         items: list[MediaItem] = []
         for item in post.items:
             if (size := item.path.stat().st_size) > self.settings.max_upload_bytes:
@@ -107,9 +99,9 @@ class Delivery:
             item = items[0]
             if item.kind is not Kind.PHOTO:
                 video = VideoFile(path=item.path, info=post.info)
-                return await self.send_video(chat_id, video, caption=caption, workdir=workdir, reply_to=reply_to)
+                return await self.send_video(chat_id, video, caption=caption, workdir=workdir)
             path = await asyncio.to_thread(_fit_photo, item.path, workdir / "tg-photo-0.jpg")
-            msg = await self._send(SendPhoto(chat_id=chat_id, photo=_uri(path), caption=caption or None), reply_to)
+            msg = await self._send(SendPhoto(chat_id=chat_id, photo=_uri(path), caption=caption or None))
             kind, file_id = _media_of(msg)
             return Sent(kind=kind, file_id=file_id, size_bytes=path.stat().st_size, caption=caption)
 
@@ -137,12 +129,12 @@ class Delivery:
             total += path.stat().st_size
 
         entries: list[dict[str, str]] = []
-        for msg in await self._send_album(chat_id, media, reply_to):
+        for msg in await self._send_album(chat_id, media):
             kind, file_id = _media_of(msg)
             entries.append({"type": "photo" if kind is Kind.PHOTO else "video", "file_id": file_id})
         return Sent(kind=Kind.ALBUM, file_id=json.dumps(entries), size_bytes=total, caption=caption)
 
-    async def send_cached(self, chat_id: int, sent: Sent, *, reply_to: int | None = None) -> None:
+    async def send_cached(self, chat_id: int, sent: Sent) -> None:
         """Re-sends by file_id. TelegramBadRequest (e.g. a stale file_id) propagates to the caller."""
         caption = sent.caption or None
         method: TelegramMethod[Message]
@@ -154,7 +146,7 @@ class Delivery:
                     else InputMediaVideo(media=e["file_id"], caption=caption if i == 0 else None, supports_streaming=True)
                     for i, e in enumerate(json.loads(sent.file_id))
                 ]
-                await self._send_album(chat_id, media, reply_to)
+                await self._send_album(chat_id, media)
                 return
             case Kind.VIDEO:
                 method = SendVideo(chat_id=chat_id, video=sent.file_id, caption=caption, supports_streaming=True)
@@ -166,7 +158,7 @@ class Delivery:
                 method = SendAnimation(chat_id=chat_id, animation=sent.file_id, caption=caption)
             case Kind.DOCUMENT:
                 method = SendDocument(chat_id=chat_id, document=sent.file_id, caption=caption)
-        await self._send(method, reply_to)
+        await self._send(method)
 
     def _checked_size(self, path: Path) -> int:
         size = path.stat().st_size
@@ -174,17 +166,17 @@ class Delivery:
             raise DownloadError(Reason.TOO_LARGE, f"{path.name} is {size} bytes")
         return size
 
-    async def _send_album(self, chat_id: int, media: list[MediaUnion], reply_to: int | None) -> list[Message]:
+    async def _send_album(self, chat_id: int, media: list[MediaUnion]) -> list[Message]:
         msgs: list[Message] = []
         for chunk in _chunks(media):
-            msgs += await self._send(SendMediaGroup(chat_id=chat_id, media=chunk), reply_to)
+            msgs += await self._send(SendMediaGroup(chat_id=chat_id, media=chunk))
         return msgs
 
-    async def _send[T](self, method: TelegramMethod[T], reply_to: int | None) -> T:
-        """The one place that sets reply parameters, the long upload timeout and the flood-control retry."""
-        if reply_to:
-            reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
-            method = method.model_copy(update={"reply_parameters": reply})
+    async def _send[T](self, method: TelegramMethod[T]) -> T:
+        """The one place that sets the long upload timeout and the flood-control retry.
+
+        Files are not sent as replies: the request they answer is deleted once delivered (see cleanup).
+        """
         tries = 1
         while True:
             try:

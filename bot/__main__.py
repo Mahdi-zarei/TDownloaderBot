@@ -17,7 +17,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, Telegra
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, User
 
-from . import admin, handlers, manage, playlist, search, tag_editor
+from . import admin, cleanup, handlers, manage, playlist, search, tag_editor
 from .alerts import Alerts
 from .config import Settings
 from .context import Ctx
@@ -101,6 +101,7 @@ async def housekeeping(ctx: Ctx) -> None:
             await playlist.expire_sessions(ctx)
             await search.expire_sessions(ctx)
             tag_editor.expire_sessions(ctx)
+            cleanup.expire()
         except Exception:
             log.exception("housekeeping failed")
 
