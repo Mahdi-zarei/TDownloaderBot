@@ -1,4 +1,4 @@
-# NovaBot
+# TDownloaderBot
 
 A self-hosted Telegram bot that downloads media. Send it a YouTube, Instagram, SoundCloud or Spotify link
 (or anything else [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports) and it sends the file back: video
