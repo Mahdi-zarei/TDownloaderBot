@@ -266,6 +266,11 @@ def _classify(lines: Iterable[str]) -> tuple[Reason, bool] | None:
 _JS_CHALLENGE = _rx(r"(?:challenge|signature) solving failed", r"error solving \d+ challenge", r"nsig extraction failed")
 _JS_CHALLENGE_SYMPTOMS = frozenset({Reason.BLOCKED, Reason.NO_MEDIA, Reason.FAILED})
 
+# YouTube now and then refuses a media link it has just handed out. yt-dlp doesn't retry a 403, but a new run
+# gets a new link, which often works.
+_LINK_REFUSED = _rx(r"unable to download video data: http error 403")
+_LINK_REFUSED_WAIT = 3.0
+
 
 def _diagnose(stderr: Iterable[str]) -> tuple[Reason, bool]:
     lines = list(stderr)
@@ -993,10 +998,10 @@ class Downloader:
                 "--print-to-file", "pre_process:%(live_status)s|%(is_live)s|%(duration)s", _tmpl(meta_txt),
             ]
 
-        async def attempt(cookies: Path | None) -> list[Path]:
+        async def fetch(cookies: Path | None, *extra: str) -> list[Path]:
             for p in (files_txt, sizes_txt, meta_txt):
                 p.unlink(missing_ok=True)
-            cmd = self._ytdlp_cmd(rule, proxy, cookies, full, url, playlist=playlist)
+            cmd = self._ytdlp_cmd(rule, proxy, cookies, [*full, *extra], url, playlist=playlist)
             run = await _exec(cmd, timeout=_remaining(deadline), on_line=_Tracker(progress, sizes_txt), cwd=workdir)
             files = list(dict.fromkeys(p for p in map(Path, _read_lines(files_txt)) if p.is_file()))
             if not files:
@@ -1004,6 +1009,22 @@ class Downloader:
             if run.code:
                 log.warning("yt-dlp exited %d with %d file(s) for a %s download", run.code, len(files), rule.name)
             return files
+
+        async def attempt(cookies: Path | None) -> list[Path]:
+            try:
+                return await fetch(cookies)
+            except _ToolError as e:
+                if e.reason is not Reason.BLOCKED or e.auth or not _LINK_REFUSED.search(e.detail):
+                    raise
+            log.info("%s: media link refused (403), trying once more", rule.name)
+            await asyncio.sleep(_LINK_REFUSED_WAIT)
+            progress.set(Stage.DOWNLOADING)
+            try:
+                # The new run may pick another format, which must not be appended to a partial file.
+                return await fetch(cookies, "--no-continue")
+            except _ToolError as e:
+                e.detail += "\n[second try: the first one also ended in an error, HTTP 403 on the media link]"
+                raise
 
         progress.set(Stage.DOWNLOADING)
         return await self._attempts(rule, workdir, attempt)
