@@ -2,7 +2,7 @@ import re
 from functools import cached_property
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MB = 1024 * 1024
@@ -31,8 +31,9 @@ class Settings(BaseSettings):
     # Loopback port of the warp service's SOCKS5 proxy; compose reads the same WARP_PORT.
     warp_port: int = 1081
 
-    global_downloads: int = 2
-    youtube_concurrency: int = 2
+    global_downloads: int = 5
+    youtube_concurrency: int = 4
+    playlist_concurrency: int = Field(4, ge=1)
     probe_concurrency: int = 3
     user_running: int = 1
     user_queued: int = 3

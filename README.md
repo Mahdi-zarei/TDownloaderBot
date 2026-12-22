@@ -12,7 +12,8 @@ in the quality you pick, or audio with tags and cover art.
   results to get them.
 - Repeat requests are answered instantly from a cache.
 - Keeps the chat clean: once a request is delivered, your link and the bot's messages about it are removed,
-  leaving only the files. After a failure they stay, so you can see what went wrong.
+  leaving only the files. After a failure they stay, so you can see what went wrong. A finished
+  playlist's link is removed if any of its tracks was sent; a summary lists the ones that weren't.
 - Per-source egress: direct, built-in Cloudflare WARP, or your own SOCKS5/HTTP proxy.
 - Admin tools (stats, users, bans, broadcast, failure log, `/selftest`) that don't show the admin what
   people download.
@@ -114,10 +115,10 @@ tags the file with Spotify's metadata and cover, at YouTube's audio quality (AAC
 links the matched upload.
 
 For an album or playlist link the bot lists its tracks (from Spotify's public embed player, which shows at most
-the first 100). Tap tracks to pick them, or download all. The tracks then arrive one by one, each as its own
-download (cached, counted and limited like any other), with a summary of what could not be matched at the end.
-One list per user downloads at a time, and `/cancel` stops it. Private playlists, Liked Songs, artists and
-podcasts aren't supported.
+the first 100). Tap tracks to pick them, or download all. Several tracks download at once
+(`PLAYLIST_CONCURRENCY`, 4 by default) and arrive in the list's order, each cached and counted like any other
+download, with a summary of what could not be matched at the end. One list per user downloads at a time, and
+`/cancel` stops it. Private playlists, Liked Songs, artists and podcasts aren't supported.
 
 **Search:** text without a link (or `/search <name>`) is searched on one of three tabs: 🎵 Songs (YouTube Music,
 sent straight as audio), ▶️ YouTube (opens the quality picker) and ☁️ SoundCloud (audio). Each tab shows up to 15

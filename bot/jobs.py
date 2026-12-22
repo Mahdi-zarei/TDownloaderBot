@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,6 +28,16 @@ class Job:
     task: asyncio.Task[None] | None = None
     running: bool = False
     data: dict[str, Any] = field(default_factory=dict)  # free-form per-flow state
+    # Only a playlist's or album's track has a turn: set once every track before it is sent or given up.
+    turn: asyncio.Event | None = None
+    # While the flow runs: gives the job's slots back early, and the flow's time limit.
+    free_slot: Callable[[], Awaitable[None]] | None = None
+    timeout: asyncio.Timeout | None = None
+
+    @property
+    def lane(self) -> tuple[int, bool]:
+        """Whose slots the job takes: a list's tracks have their own, beside the user's other jobs."""
+        return self.user_id, self.turn is not None
 
 
 JobFn = Callable[[Job], Coroutine[Any, Any, None]]
@@ -41,14 +51,17 @@ class JobManager:
     and it can report that like any other outcome.
     """
 
-    def __init__(self, *, global_limit: int, user_running: int, user_queued: int, source_limits: dict[str, int]):
+    def __init__(
+        self, *, global_limit: int, user_running: int, user_queued: int, list_running: int,
+        source_limits: dict[str, int],
+    ):
         self._global = asyncio.Semaphore(global_limit)
         self._user_running = user_running
         self._user_cap = user_running + user_queued
-        self._user_sems: dict[int, asyncio.Semaphore] = {}
+        self._list_running = list_running
+        self._lane_sems: dict[tuple[int, bool], asyncio.Semaphore] = {}
         self._source_sems = {name: asyncio.Semaphore(n) for name, n in source_limits.items() if n}
         self._jobs: dict[int, Job] = {}
-        self._freed = asyncio.Event()  # set whenever a job leaves
 
     def all(self) -> list[Job]:
         return list(self._jobs.values())
@@ -56,8 +69,12 @@ class JobManager:
     def user_jobs(self, user_id: int) -> list[Job]:
         return [j for j in self._jobs.values() if j.user_id == user_id]
 
+    def queue_size(self, user_id: int) -> int:
+        """The user's jobs that count against their limit: all but the tracks of a list."""
+        return sum(1 for j in self.user_jobs(user_id) if j.turn is None)
+
     def can_submit(self, user_id: int) -> bool:
-        return len(self.user_jobs(user_id)) < self._user_cap
+        return self.queue_size(user_id) < self._user_cap
 
     @property
     def running_count(self) -> int:
@@ -68,11 +85,11 @@ class JobManager:
         return sum(1 for j in self._jobs.values() if not j.running)
 
     def queued_ahead(self, job: Job) -> int:
-        """Rough queue position: waiting jobs submitted before this one."""
-        return sum(1 for j in self._jobs.values() if not j.running and j.id < job.id)
+        """Rough queue position: waiting jobs submitted before this one. Lists' tracks mostly wait on each other."""
+        return sum(1 for j in self._jobs.values() if not j.running and j.turn is None and j.id < job.id)
 
     def submit(self, job: Job, fn: JobFn) -> asyncio.Task[None]:
-        if not self.can_submit(job.user_id):
+        if job.turn is None and not self.can_submit(job.user_id):
             raise QueueFull
         self._jobs[job.id] = job
         job.task = asyncio.create_task(fn(job), name=f"job-{job.id}")
@@ -82,26 +99,21 @@ class JobManager:
 
     def _forget(self, job: Job) -> None:
         self._jobs.pop(job.id, None)
-        # Only tasks of jobs still in _jobs can hold or wait on a user's semaphore, so with none left it is idle.
-        if not self.user_jobs(job.user_id):
-            self._user_sems.pop(job.user_id, None)
-        self._freed.set()
-
-    async def wait_for_room(self, user_id: int) -> None:
-        """Returns once the user may submit another job (which another submit can still take first)."""
-        while not self.can_submit(user_id):
-            self._freed.clear()
-            await self._freed.wait()
+        # Only tasks of jobs still in _jobs can hold or wait on a lane's semaphore, so with none left it is idle.
+        if all(j.lane != job.lane for j in self._jobs.values()):
+            self._lane_sems.pop(job.lane, None)
 
     @asynccontextmanager
     async def slot(self, job: Job) -> AsyncIterator[None]:
-        """Waits for the user's, the source's and the global slot, always in that order."""
-        user_sem = self._user_sems.setdefault(job.user_id, asyncio.Semaphore(self._user_running))
+        """Waits for the lane's, the source's and the global slot, always in that order."""
+        limit = self._user_running if job.turn is None else self._list_running
+        lane_sem = self._lane_sems.setdefault(job.lane, asyncio.Semaphore(limit))
         async with AsyncExitStack() as stack:
-            await stack.enter_async_context(user_sem)
+            await stack.enter_async_context(lane_sem)
             if source_sem := self._source_sems.get(job.rule.limit_group or job.rule.name):
                 await stack.enter_async_context(source_sem)
             await stack.enter_async_context(self._global)
+            job.free_slot = stack.aclose
             job.running = True
             job.progress.set(Stage.STARTING)
             try:

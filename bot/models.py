@@ -20,6 +20,7 @@ class Stage(StrEnum):
     STARTING = "starting"
     DOWNLOADING = "downloading"
     PROCESSING = "processing"
+    READY = "ready"  # a list's track waiting for the ones before it to be sent
     UPLOADING = "uploading"
 
 

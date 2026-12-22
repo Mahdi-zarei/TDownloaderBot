@@ -1,6 +1,6 @@
-"""Playlist and album picker, and the batch that sends the picked tracks one by one.
+"""Playlist and album picker, and the batch that downloads the picked tracks in parallel and sends them in order.
 
-Each track runs as an ordinary silent job (its own DB row, cache entry and concurrency limits);
+Each track runs as a job with its own DB row and cache entry, in slots of the list's own (see Job.turn);
 the picker message turns into the batch's status message.
 """
 
@@ -11,6 +11,7 @@ import html
 import logging
 import secrets
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from aiogram import Router
@@ -21,7 +22,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from . import cleanup, pipeline
 from .context import Ctx
 from .jobs import Job
-from .models import DownloadError, MediaRef, TrackList
+from .models import DownloadError, MediaRef, Progress, Stage, TrackList
 from .sources import SourceRule
 
 log = logging.getLogger(__name__)
@@ -30,6 +31,13 @@ router = Router(name="playlist")
 PAGE_SIZE = 10
 LABEL_LIMIT = 56
 FAILURES_SHOWN = 30
+STAGE_ICON = {
+    Stage.STARTING: "🔎",
+    Stage.DOWNLOADING: "⬇️",
+    Stage.PROCESSING: "⚙️",
+    Stage.READY: "☑️",
+    Stage.UPLOADING: "📤",
+}
 
 
 class ListCb(CallbackData, prefix="pl"):
@@ -49,12 +57,13 @@ class ListSession:
     selected: set[int] = field(default_factory=set)
     page: int = 0
     touched: float = field(default_factory=time.monotonic)
-    # The batch, once started.
+    # The batch, once started. Positions are indexes into `picked`.
     task: asyncio.Task[None] | None = None
-    picked: list[int] = field(default_factory=list)
-    current: int | None = None
-    job: Job | None = None
-    waiting: bool = False  # for room in the user's queue
+    picked: list[int] = field(default_factory=list)  # track indexes
+    turns: list[asyncio.Event] = field(default_factory=list)  # by position, see Job.turn
+    settled: set[int] = field(default_factory=set)  # positions sent or given up
+    jobs: dict[int, Job] = field(default_factory=dict)  # by position
+    helpers: list[asyncio.Task[None]] = field(default_factory=list)  # the workers and the status ticker
     sent: int = 0
     failed: list[tuple[int, str]] = field(default_factory=list)  # (track index, why)
     shown: str | None = None
@@ -205,18 +214,22 @@ async def _start(ctx: Ctx, s: ListSession, cb: CallbackQuery, picked: list[int])
 # Batch
 
 
+def _track_line(s: ListSession, i: int, p: Progress) -> str:
+    line = f"{STAGE_ICON.get(p.stage, '⏳')} {i + 1}. {html.escape(pipeline.truncate(_label(s, i), LABEL_LIMIT))}"
+    return line if p.fraction is None else f"{line} · {p.fraction:.0%}"
+
+
 def _progress_view(ctx: Ctx, s: ListSession) -> tuple[str, InlineKeyboardMarkup]:
     done, total = s.sent + len(s.failed), len(s.picked)
     counts = f"{pipeline.progress_bar(done / total)} {done} of {total}"
     if s.failed:
         counts += f" · ⚠️ {len(s.failed)} not sent"
     lines = [f"⬇️ {_title(s)}", counts]
-    if s.current is not None:
-        lines += ["", f"{s.current + 1}. {html.escape(pipeline.truncate(_label(s, s.current), 200))}"]
-        if s.job is not None:
-            lines.append(pipeline.queued_text(ctx, s.job) or pipeline.progress_text(s.job.progress))
-        elif s.waiting:
-            lines.append("⏳ Waiting for your other downloads…")
+    running = [_track_line(s, s.picked[pos], job.progress) for pos, job in sorted(s.jobs.items()) if job.running]
+    if running:
+        lines += ["", *running]
+    elif s.jobs and (queued := pipeline.queued_text(ctx, s.jobs[min(s.jobs)])):
+        lines += ["", queued]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=[[_button(s, "✖ Cancel", "stop")]])
 
 
@@ -233,7 +246,7 @@ def _summary(s: ListSession, head: str, note: str = "") -> str:
     if s.failed:
         lines += ["", "<b>Not sent:</b>"]
         groups: dict[str, list[int]] = {}
-        for i, why in s.failed:
+        for i, why in sorted(s.failed):
             groups.setdefault(why, []).append(i)
         room = FAILURES_SHOWN
         for why, indexes in groups.items():
@@ -250,91 +263,118 @@ def _summary(s: ListSession, head: str, note: str = "") -> str:
     return "\n".join(lines)
 
 
+async def _tick(ctx: Ctx, s: ListSession) -> None:
+    while True:
+        try:
+            await _show_progress(ctx, s)
+        except Exception:
+            log.exception("status ticker for list %s", s.token)
+        await asyncio.sleep(ctx.settings.progress_interval)
+
+
 async def _run(ctx: Ctx, s: ListSession) -> None:
+    s.turns = [asyncio.Event() for _ in s.picked]
+    s.turns[0].set()
+    positions = iter(range(len(s.picked)))
+    # Twice as many as may download at once, so a slow track holding up the finished ones after it doesn't
+    # keep the next ones from downloading.
+    width = min(2 * ctx.settings.playlist_concurrency, len(s.picked))
+    workers = [asyncio.create_task(_worker(ctx, s, positions), name=f"list-{s.token}-{n}") for n in range(width)]
+    s.helpers = [*workers, asyncio.create_task(_tick(ctx, s), name=f"list-ticker-{s.token}")]
     try:
-        await _show_progress(ctx, s)
-        for i in s.picked:
-            s.current = i
-            if not await _send_track(ctx, s, i):
-                await _stop(ctx, s)
-                return
-        s.current = None
+        await asyncio.gather(*workers)
+        await _halt(s)
         await _report(ctx, s)
     except asyncio.CancelledError:
-        # Shielded so a second cancel can't leave the current track's job running or the message stale.
+        # Shielded so a second cancel can't leave the tracks' jobs running or the message stale.
         await asyncio.shield(ctx.spawn(_stop(ctx, s), name=f"list-stop-{s.token}"))
         raise
     except TelegramForbiddenError:
         log.info("user %s blocked the bot", s.user_id)
+        await _halt(s)
     except Exception as e:
+        await _halt(s)
         await ctx.alerts.error(f"list:{type(e).__name__}", "Track list download crashed", e, user=s.user_id)
         await pipeline.edit_message(ctx.bot, s.chat_id, s.message_id, _summary(s, "⚠️", pipeline.GENERIC_FAILURE))
     finally:
         _sessions.pop(s.token, None)
 
 
-async def _send_track(ctx: Ctx, s: ListSession, i: int) -> bool:
-    """Sends track i like a link of its own; False when the batch has to stop."""
-    try:
-        rule, ref = ctx.sources.match(s.tracks.items[i].url)
-    except DownloadError as e:
-        s.failed.append((i, e.user_text))
-        return True
-    fmt, flow = pipeline.FLOWS[rule.mode]
-    if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=s.user_id, chat_id=s.chat_id, request_id=None):
-        s.sent += 1
-        return True
-    while (job := await pipeline.enqueue(
-        ctx, rule=rule, ref=ref, fmt=fmt, user_id=s.user_id, chat_id=s.chat_id, reply_to=None, flow=flow, silent=True,
-    )) is None:
-        s.waiting = True
-        await _show_progress(ctx, s)
-        await ctx.jobs.wait_for_room(s.user_id)
-    s.waiting, s.job = False, job
-    task = job.task
-    assert task is not None
-    while not task.done():
-        await _show_progress(ctx, s)
-        await asyncio.wait({task}, timeout=ctx.settings.progress_interval)
-    s.job = None
+async def _worker(ctx: Ctx, s: ListSession, positions: Iterator[int]) -> None:
+    for pos in positions:
+        why = await _send_track(ctx, s, pos)
+        if why is None:
+            s.sent += 1
+        else:
+            s.failed.append((s.picked[pos], why))
+        s.settled.add(pos)
+        first = next((p for p in range(len(s.picked)) if p not in s.settled), None)
+        if first is not None:
+            s.turns[first].set()
 
-    if task.cancelled():
-        # The admin cancelled this one track, or the bot is shutting down.
-        if ctx.closing:
-            return False
-        s.failed.append((i, "Cancelled."))
-        return True
+
+async def _send_track(ctx: Ctx, s: ListSession, pos: int) -> str | None:
+    """Sends a track like a link of its own when its turn comes; returns why it could not be sent, if so."""
+    try:
+        rule, ref = ctx.sources.match(s.tracks.items[s.picked[pos]].url)
+    except DownloadError as e:
+        return e.user_text
+    fmt, flow = pipeline.FLOWS[rule.mode]
+    turn = s.turns[pos]
+    if await ctx.db.cached_keys([ref.cache_key(fmt)]):
+        await turn.wait()
+        if await pipeline.send_from_cache(ctx, rule, ref, fmt, user_id=s.user_id, chat_id=s.chat_id, request_id=None):
+            return None
+    job = await pipeline.enqueue(
+        ctx, rule=rule, ref=ref, fmt=fmt, user_id=s.user_id, chat_id=s.chat_id, reply_to=None, flow=flow, turn=turn,
+    )
+    assert job is not None and job.task is not None
+    s.jobs[pos] = job
+    await asyncio.wait({job.task})
+    del s.jobs[pos]
+    if job.task.cancelled():  # by the admin, just this one
+        return "Cancelled."
     error = job.data.get("error")
-    if isinstance(error, TelegramForbiddenError):
-        return False
     if error is None:
-        s.sent += 1
-    else:
-        s.failed.append((i, error.user_text if isinstance(error, DownloadError) else "Something went wrong."))
-    return True
+        return None
+    if isinstance(error, TelegramForbiddenError):
+        raise error
+    return error.user_text if isinstance(error, DownloadError) else "Something went wrong."
+
+
+async def _halt(s: ListSession) -> None:
+    """Cancels whatever the batch still has going: workers, status ticker and tracks' jobs."""
+    tasks = [*s.helpers, *(job.task for job in s.jobs.values() if job.task is not None)]
+    for task in tasks:
+        if not task.cancelling():  # a second cancel would cut short a job's own report of the first
+            task.cancel()
+    await asyncio.wait(tasks, timeout=15)
 
 
 async def _report(ctx: Ctx, s: ListSession) -> None:
-    """The status message above the sent tracks is removed; a summary of what wasn't sent goes below them."""
-    if not s.failed:
+    """Removes the status message above the sent tracks, and the user's link unless nothing was sent.
+
+    A summary of what wasn't sent goes below the tracks.
+    """
+    summary_sent = True
+    if s.failed:
+        text = _summary(s, "⚠️")
+        reply = None if s.sent else pipeline.reply_params(s.reply_to)
+        try:
+            await cleanup.retry_flood(lambda: ctx.bot.send_message(s.chat_id, text, reply_parameters=reply))
+        except (TelegramBadRequest, TelegramRetryAfter) as e:
+            log.warning("list summary not sent: %s", e.message)
+            summary_sent = False
+            if not await pipeline.edit_message(ctx.bot, s.chat_id, s.message_id, text):
+                return
+    if summary_sent:
         await pipeline.delete_message(ctx.bot, s.chat_id, s.message_id)
+    if s.sent:
         await pipeline.quiet(cleanup.delivered(ctx.bot, s.chat_id, s.reply_to))
-        return
-    text = _summary(s, "⚠️")
-    try:
-        await ctx.bot.send_message(s.chat_id, text, reply_parameters=pipeline.reply_params(s.reply_to))
-    except (TelegramBadRequest, TelegramRetryAfter) as e:
-        log.warning("list summary not sent: %s", e.message)
-        await pipeline.edit_message(ctx.bot, s.chat_id, s.message_id, text)
-        return
-    await pipeline.delete_message(ctx.bot, s.chat_id, s.message_id)
 
 
 async def _stop(ctx: Ctx, s: ListSession) -> None:
-    task = s.job.task if s.job is not None else None
-    if task is not None and not task.done():
-        task.cancel()
-        await asyncio.wait({task}, timeout=15)
+    await _halt(s)
     note = "Stopped: the bot is restarting. Send the link again for the rest." if ctx.closing else "Cancelled."
     await pipeline.edit_message(ctx.bot, s.chat_id, s.message_id, _summary(s, "✖", note))
 

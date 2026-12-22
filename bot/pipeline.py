@@ -49,6 +49,7 @@ STAGE_LABEL = {
     Stage.STARTING: "⏳ Starting…",
     Stage.DOWNLOADING: "⬇️ Downloading…",
     Stage.PROCESSING: "⚙️ Processing…",
+    Stage.READY: "☑️ Waiting for its turn…",
     Stage.UPLOADING: "📤 Uploading…",
 }
 
@@ -93,8 +94,8 @@ async def edit_message(
 
 async def delete_message(bot: Bot, chat_id: int, message_id: int) -> bool:
     try:
-        return await bot.delete_message(chat_id, message_id)
-    except (TelegramBadRequest, TelegramForbiddenError) as e:
+        return await cleanup.retry_flood(lambda: bot.delete_message(chat_id, message_id))
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter) as e:
         log.debug("delete %s/%s failed: %s", chat_id, message_id, e)
         return False
 
@@ -180,7 +181,7 @@ def failure_text(e: DownloadError) -> str:
 
 
 def queue_full_text(ctx: Ctx, user_id: int) -> str:
-    n = len(ctx.jobs.user_jobs(user_id))
+    n = ctx.jobs.queue_size(user_id)
     return f"You already have {n} download{'s' if n != 1 else ''} in progress. Wait for one to finish, or use /cancel."
 
 
@@ -277,15 +278,14 @@ async def enqueue(
     status_message_id: int | None = None,
     view: View | None = None,
     data: dict[str, Any] | None = None,
-    silent: bool = False,
+    turn: asyncio.Event | None = None,
 ) -> Job | None:
     """Creates the job row and status message and submits the job; None when the user's queue is full.
 
-    A silent job posts no status message and no queue-full notice: a playlist shows its progress itself.
+    `turn` makes it a track of a playlist or album (see Job.turn): it doesn't count against the user's queue, posts
+    no status message (the list shows its progress itself), and is sent when `turn` is set.
     """
-    if not ctx.jobs.can_submit(user_id):
-        if silent:
-            return None
+    if turn is None and not ctx.jobs.can_submit(user_id):
         text = queue_full_text(ctx, user_id)
         if status_message_id is None:
             await ctx.bot.send_message(chat_id, text, reply_parameters=reply_params(reply_to))
@@ -298,10 +298,10 @@ async def enqueue(
     job_id = await ctx.db.job_create(user_id, rule.name, fmt, egress=egress)
     job = Job(
         id=job_id, user_id=user_id, chat_id=chat_id, rule=rule, ref=ref, fmt=fmt, egress=egress,
-        data={"reply_to": reply_to, **(data or {})},
+        data={"reply_to": reply_to, **(data or {})}, turn=turn,
     )
     render = view or status_view(ctx)
-    if not silent:
+    if turn is None:
         text, markup = render(job)
         try:
             if status_message_id is None:
@@ -357,7 +357,7 @@ async def run(ctx: Ctx, job: Job, flow: Flow, view: View) -> None:
 async def _execute(ctx: Ctx, job: Job, flow: Flow, workdir: Path) -> Sent | None:
     async with ctx.jobs.slot(job):
         await ctx.db.job_started(job.id)
-        timeout = asyncio.timeout(ctx.settings.job_timeout)
+        timeout = job.timeout = asyncio.timeout(ctx.settings.job_timeout)
         try:
             async with timeout:
                 return await flow(ctx, job, workdir)
@@ -447,6 +447,20 @@ async def lookup_failed(
 # Flows
 
 
+async def _start_upload(ctx: Ctx, job: Job) -> None:
+    """A flow's last step before sending. A list's track gives its slots to the next one and waits for its turn."""
+    if job.turn is not None:
+        assert job.free_slot is not None and job.timeout is not None
+        await job.free_slot()
+        if not job.turn.is_set():
+            job.progress.set(Stage.READY)
+            # Not limited here: the tracks it waits for have time limits of their own.
+            job.timeout.reschedule(None)
+            await job.turn.wait()
+            job.timeout.reschedule(asyncio.get_running_loop().time() + ctx.settings.job_timeout)
+    job.progress.set(Stage.UPLOADING)
+
+
 async def _cache(ctx: Ctx, job: Job, sent: Sent) -> None:
     await quiet(ctx.db.put_cache(job.ref.cache_key(job.fmt), sent))
 
@@ -454,7 +468,7 @@ async def _cache(ctx: Ctx, job: Job, sent: Sent) -> None:
 async def video_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     quality: Quality = job.data["quality"]
     video = await ctx.downloader.download_video(job.rule, job.ref.url, quality, workdir, job.progress)
-    job.progress.set(Stage.UPLOADING)
+    await _start_upload(ctx, job)
     sent = await ctx.delivery.send_video(
         job.chat_id, video, caption=video_caption(video.info, job.ref.url), workdir=workdir
     )
@@ -467,7 +481,7 @@ async def audio_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     job.progress.set(Stage.PROCESSING)
     tags = tagging.default_tags(audio.info)
     prepared = await tagging.prepare_audio(audio, tags, fmt=None, cover_src=audio.thumb, crop=True)
-    job.progress.set(Stage.UPLOADING)
+    await _start_upload(ctx, job)
     sent = await ctx.delivery.send_audio(
         job.chat_id, prepared, caption=audio_caption(job.rule, audio.info, job.ref.url)
     )
@@ -494,7 +508,7 @@ async def match_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     cover = await spotify.fetch_cover(meta.cover_url, workdir / "source-cover.jpg") if meta.cover_url else None
     tags = Tags(title=meta.title, artist=meta.artist, album=meta.album, year=meta.year)
     prepared = await tagging.prepare_audio(audio, tags, fmt=None, cover_src=cover or audio.thumb, crop=True)
-    job.progress.set(Stage.UPLOADING)
+    await _start_upload(ctx, job)
     caption = f"{link(meta.url or job.ref.url, rule.label)} · {link(match.url, match.via)}"
     sent = await ctx.delivery.send_audio(job.chat_id, prepared, caption=caption)
     await _cache(ctx, job, sent)
@@ -503,7 +517,7 @@ async def match_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
 
 async def post_flow(ctx: Ctx, job: Job, workdir: Path) -> Sent:
     post = await ctx.downloader.download_post(job.rule, job.ref.url, workdir, job.progress)
-    job.progress.set(Stage.UPLOADING)
+    await _start_upload(ctx, job)
     sent = await ctx.delivery.send_post(
         job.chat_id, post, caption=post_caption(job.rule, post, job.ref.url), workdir=workdir
     )

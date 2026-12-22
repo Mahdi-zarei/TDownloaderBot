@@ -152,6 +152,7 @@ async def main() -> None:
             global_limit=settings.global_downloads,
             user_running=settings.user_running,
             user_queued=settings.user_queued,
+            list_running=settings.playlist_concurrency,
             source_limits={r.name: r.max_concurrent for r in sources.rules if r.max_concurrent},
         )
         metrics = Metrics()
